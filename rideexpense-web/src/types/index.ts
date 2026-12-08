@@ -306,7 +306,15 @@ export interface BudgetProgress {
 export interface AppNotification {
   _id: string;
   userId: string;
-  type: 'budget_alert' | 'maintenance_reminder' | 'insurance_renewal' | 'service_reminder' | 'expense' | 'system';
+  type:
+    | 'budget_alert'
+    | 'maintenance_reminder'
+    | 'insurance_renewal'
+    | 'service_reminder'
+    | 'expense'
+    | 'ride_started'
+    | 'ride_completed'
+    | 'system';
   title: string;
   body: string;
   isRead: boolean;

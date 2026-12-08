@@ -1,4 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, Trash2, X } from 'lucide-react';
 
 export type ToastTone = 'success' | 'error' | 'warning' | 'info';
@@ -162,8 +170,13 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  const contextValue = useMemo<ToastContextValue>(
+    () => ({ notify, success, error, warning, info, confirm }),
+    [notify, success, error, warning, info, confirm],
+  );
+
   return (
-    <ToastContext.Provider value={{ notify, success, error, warning, info, confirm }}>
+    <ToastContext.Provider value={contextValue}>
       {children}
 
       {/* Top-Right Popup Card Stack */}

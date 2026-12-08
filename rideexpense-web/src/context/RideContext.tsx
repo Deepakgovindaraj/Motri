@@ -9,6 +9,7 @@ import {
   haversineDistanceKm,
   reverseGeocodeLabel,
 } from '../utils/location';
+import { showDeviceNotification, triggerNotificationsRefresh } from '../utils/rideNotifications';
 import { useAuth } from './AuthContext';
 
 const LAST_PETROL_PRICE_KEY = 'vehixa_last_petrol_price';
@@ -113,7 +114,7 @@ function mergeUniquePoints(
 }
 
 export function RideProvider({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, preferences } = useAuth();
   const [activeRide, setActiveRide] = useState<Trip | null>(null);
   const [livePoints, setLivePoints] = useState<TripLocationPoint[]>([]);
   const [routePoints, setRoutePoints] = useState<TripLocationPoint[]>([]);
@@ -510,6 +511,14 @@ export function RideProvider({ children }: { children: React.ReactNode }) {
       }
 
       beginLiveWatch(trip._id, new Date(trip.startTime).getTime());
+      triggerNotificationsRefresh();
+      if (preferences?.pushNotificationsEnabled !== false) {
+        void showDeviceNotification(
+          'Ride Started · Vehixa',
+          `Live GPS tracking started from ${detectedStart}.`,
+          `vehixa-ride-${trip._id}`,
+        );
+      }
       return trip;
     } finally {
       setIsBusy(false);
@@ -554,14 +563,17 @@ export function RideProvider({ children }: { children: React.ReactNode }) {
         const movedKm = lastPt
           ? haversineDistanceKm(lastPt.latitude, lastPt.longitude, finalPoint.latitude, finalPoint.longitude)
           : 1;
-        if (!lastPt || movedKm >= 0.005) {
+        if (!lastPt || movedKm >= 0.002 || livePointsRef.current.length === 1) {
           livePointsRef.current = mergeUniquePoints(livePointsRef.current, [finalPoint]);
           pendingQueueRef.current = [...pendingQueueRef.current, finalPoint];
         }
       }
 
-      // Flush any unsynced points before finalizing distance
+      // Flush any unsynced points before finalizing so the full path is stored in MongoDB
       await flushPendingPoints(tripId);
+      if (pendingQueueRef.current.length > 0) {
+        await flushPendingPoints(tripId);
+      }
 
       // Compute final road-aware distance across any screen-lock gaps
       let computedDistanceKm: number | undefined;
@@ -601,6 +613,14 @@ export function RideProvider({ children }: { children: React.ReactNode }) {
       setLiveAccuracy(null);
       setElapsedSeconds(0);
       setLastCompletedRide(completed);
+      triggerNotificationsRefresh();
+      if (preferences?.pushNotificationsEnabled !== false) {
+        void showDeviceNotification(
+          'Ride Completed · Vehixa',
+          `${completed.startLocation || 'Origin'} → ${completed.endLocation || 'Destination'}: ${completed.distance} km in ${completed.duration} min.`,
+          `vehixa-ride-${completed._id}`,
+        );
+      }
       return completed;
     } finally {
       setIsBusy(false);

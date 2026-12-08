@@ -2,6 +2,7 @@ import { FilterQuery } from 'mongoose';
 import {
   AuditLog,
   FuelLog,
+  Notification,
   OdometerReading,
   Trip,
   TripLocation,
@@ -127,6 +128,18 @@ export async function createTrip(userId: string, input: CreateTripInput) {
     resourceId: trip._id.toString(),
   });
 
+  await Notification.create({
+    userId,
+    type: 'ride_started',
+    title: `Ride Started · ${vehicle.vehicleName}`,
+    body: `Live GPS tracking started from ${input.startLocation || 'Current Location'}.`,
+    metadata: {
+      tripId: trip._id.toString(),
+      vehicleId: vehicle._id.toString(),
+      startLocation: input.startLocation,
+    },
+  });
+
   return trip.populate('vehicleId', 'vehicleName registrationNumber vehicleType');
 }
 
@@ -170,10 +183,13 @@ export async function listTrips(userId: string, query: ListTripsQuery) {
   };
 }
 
-export async function getTripById(userId: string, tripId: string) {
+export async function getTripById(
+  userId: string,
+  tripId: string,
+): Promise<{ trip: Record<string, unknown>; locations: unknown[] }> {
   const trip = await Trip.findOne({ _id: tripId, userId }).populate(
     'vehicleId',
-    'vehicleName registrationNumber vehicleType currentOdometer',
+    'vehicleName registrationNumber vehicleType currentOdometer expectedMileage',
   );
   if (!trip) {
     throw new AppError('Trip not found', 404, 'TRIP_NOT_FOUND');
@@ -184,7 +200,69 @@ export async function getTripById(userId: string, tripId: string) {
       ? await TripLocation.find({ tripId: trip._id, userId }).sort({ recordedAt: 1 })
       : [];
 
-  return { trip, locations };
+  // Compute ride fuel & mileage summary so historical rides show full details on inspection
+  const vehicleDoc = trip.vehicleId as unknown as {
+    _id?: unknown;
+    expectedMileage?: number;
+  };
+  const rawVehicleId = vehicleDoc?._id ?? trip.vehicleId;
+  const fuelLogs = await FuelLog.find({ userId, vehicleId: rawVehicleId }).sort({
+    odometer: 1,
+    createdAt: 1,
+  });
+
+  let computedMileage = 0;
+  let lastFullOdo: number | null = null;
+  let accFuel = 0;
+  let totalDist = 0;
+  let totalFuel = 0;
+
+  for (const log of fuelLogs) {
+    if (lastFullOdo === null) {
+      if (log.isFullTank) {
+        lastFullOdo = log.odometer;
+        accFuel = 0;
+      }
+      continue;
+    }
+    accFuel += log.quantity;
+    if (log.isFullTank && log.odometer > lastFullOdo && accFuel > 0) {
+      totalDist += log.odometer - lastFullOdo;
+      totalFuel += accFuel;
+      lastFullOdo = log.odometer;
+      accFuel = 0;
+    }
+  }
+
+  if (totalFuel > 0) {
+    computedMileage = calculateMileage(totalDist, totalFuel);
+  } else if (vehicleDoc?.expectedMileage && vehicleDoc.expectedMileage > 0) {
+    computedMileage = vehicleDoc.expectedMileage;
+  }
+
+  const latestFuelLog = fuelLogs[fuelLogs.length - 1];
+  const latestFuelPrice = latestFuelLog ? decimalToNumber(latestFuelLog.unitPrice) : 0;
+  const estimatedFuelUsed =
+    computedMileage > 0 ? Number((trip.distance / computedMileage).toFixed(3)) : 0;
+  const estimatedFuelCost =
+    estimatedFuelUsed > 0 && latestFuelPrice > 0
+      ? Number((estimatedFuelUsed * latestFuelPrice).toFixed(2))
+      : 0;
+
+  return {
+    trip: {
+      ...trip.toJSON(),
+      rideSummary: {
+        distanceKm: trip.distance,
+        durationMinutes: trip.duration,
+        mileageKmPerUnit: computedMileage,
+        estimatedFuelUsed,
+        estimatedFuelCost,
+        latestFuelPrice,
+      },
+    },
+    locations,
+  };
 }
 
 export async function updateTrip(userId: string, tripId: string, input: UpdateTripInput) {
@@ -269,7 +347,9 @@ export async function addTripLocations(
   });
 
   for (const pt of sortedPoints) {
-    if (pt.accuracy !== undefined && pt.accuracy > MAX_ACCEPTABLE_ACCURACY_METERS) {
+    // Allow slightly coarser initial/endpoint fix (up to 500m) if no points are saved yet
+    const accuracyLimit = lastPoint ? MAX_ACCEPTABLE_ACCURACY_METERS : 500;
+    if (pt.accuracy !== undefined && pt.accuracy > accuracyLimit) {
       filteredOutCount += 1;
       continue;
     }
@@ -439,6 +519,23 @@ export async function completeTrip(
     resourceType: 'Trip',
     resourceId: trip._id.toString(),
     metadata: { distance: trip.distance, duration: trip.duration },
+  });
+
+  await Notification.create({
+    userId,
+    type: 'ride_completed',
+    title: `Ride Ended · ${vehicle?.vehicleName ?? 'Vehicle'}`,
+    body: `${trip.startLocation || 'Origin'} → ${trip.endLocation || 'Destination'}: ${trip.distance} km in ${trip.duration} min${
+      computedMileage > 0 ? ` · Mileage ${computedMileage} km/unit` : ''
+    }${estimatedFuelCost > 0 ? ` · Est. fuel ${estimatedFuelCost}` : ''}.`,
+    metadata: {
+      tripId: trip._id.toString(),
+      vehicleId: trip.vehicleId.toString(),
+      distance: trip.distance,
+      duration: trip.duration,
+      mileageKmPerUnit: computedMileage,
+      estimatedFuelCost,
+    },
   });
 
   const populated = await trip.populate(

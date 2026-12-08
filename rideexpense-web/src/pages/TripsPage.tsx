@@ -1,7 +1,21 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
-import { Loader2, MapPin, Navigation, Play, Plus, Route, Square, Trash2 } from 'lucide-react';
+import {
+  Clock,
+  Fuel,
+  Gauge,
+  Loader2,
+  MapPin,
+  Navigation,
+  Play,
+  Plus,
+  Route,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { JourneyPlannerPanel, MapPickedPlace } from '../components/JourneyPlannerPanel';
 import { StartRideModal } from '../components/StartRideModal';
 import { StopRideModal } from '../components/StopRideModal';
 import { TripMap } from '../components/TripMap';
@@ -19,6 +33,12 @@ import { tripService } from '../services/tripService';
 import { vehicleService } from '../services/vehicleService';
 import { Trip, TripLocationPoint, Vehicle, VehicleRef } from '../types';
 import { formatCurrency, formatDate, formatNumber, getApiErrorMessage } from '../utils/formatters';
+import {
+  JourneyRouteResult,
+  LivePositionFix,
+  reverseGeocodeLabel,
+  watchLiveLocation,
+} from '../utils/location';
 
 interface ManualTripFormValues {
   vehicleId: string;
@@ -51,8 +71,17 @@ export function TripsPage() {
 
   const [trips, setTrips] = useState<Trip[]>([]);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
+  const [inspectedTrip, setInspectedTrip] = useState<Trip | null>(null);
   const [inspectedPoints, setInspectedPoints] = useState<TripLocationPoint[]>([]);
+  const [loadingInspect, setLoadingInspect] = useState(false);
   const [selectedTripId, setSelectedTripId] = useState<string | null>(null);
+  const [standbyPosition, setStandbyPosition] = useState<LivePositionFix | null>(null);
+  const [panelMode, setPanelMode] = useState<'ride' | 'journey'>('ride');
+  const [journeyRoutes, setJourneyRoutes] = useState<JourneyRouteResult[]>([]);
+  const [selectedRouteIndex, setSelectedRouteIndex] = useState(0);
+  const [mapPickedPlace, setMapPickedPlace] = useState<MapPickedPlace | null>(null);
+  const locationNotifiedRef = useRef(false);
+  const mapSectionRef = useRef<HTMLDivElement>(null);
 
   const [vehicleFilter, setVehicleFilter] = useState('');
   const [typeFilter, setTypeFilter] = useState<'manual' | 'gps' | ''>('');
@@ -112,7 +141,12 @@ export function TripsPage() {
       if (firstGps && !activeRide) {
         setSelectedTripId(firstGps._id);
         const detail = await tripService.getById(firstGps._id);
+        setInspectedTrip(detail.trip);
         setInspectedPoints(detail.locations);
+      } else if (!activeRide && tripsRes.items.length === 0) {
+        setSelectedTripId(null);
+        setInspectedTrip(null);
+        setInspectedPoints([]);
       }
     } catch (err) {
       setError(getApiErrorMessage(err, 'Failed to load trips'));
@@ -125,17 +159,50 @@ export function TripsPage() {
     void loadData();
   }, [loadData]);
 
-  const inspectTripRoute = async (trip: Trip) => {
-    setSelectedTripId(trip._id);
-    if (trip.trackingType !== 'gps') {
-      setInspectedPoints([]);
+  // Continuously show live moving GPS position on map even before starting a ride (like Google Maps)
+  useEffect(() => {
+    if (activeRide) {
+      setStandbyPosition(null);
       return;
     }
+    let cancelled = false;
+    const stop = watchLiveLocation((fix) => {
+      setStandbyPosition(fix);
+      if (!locationNotifiedRef.current) {
+        locationNotifiedRef.current = true;
+        void reverseGeocodeLabel(fix.latitude, fix.longitude).then((label) => {
+          if (!cancelled) {
+            toast.success(`${label} (±${Math.round(fix.accuracy)}m)`, 'Location Detected');
+          }
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [activeRide, toast]);
+
+  const inspectTripRoute = async (trip: Trip) => {
+    setSelectedTripId(trip._id);
+    setPanelMode('ride');
+    setJourneyRoutes([]);
+    setSelectedRouteIndex(0);
+    setLoadingInspect(true);
+
+    if (mapSectionRef.current) {
+      mapSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+
     try {
       const detail = await tripService.getById(trip._id);
+      setInspectedTrip(detail.trip);
       setInspectedPoints(detail.locations);
     } catch {
+      setInspectedTrip(trip);
       setInspectedPoints([]);
+    } finally {
+      setLoadingInspect(false);
     }
   };
 
@@ -186,6 +253,11 @@ export function TripsPage() {
     try {
       await tripService.remove(id);
       setTrips((prev) => prev.filter((t) => t._id !== id));
+      if (selectedTripId === id) {
+        setSelectedTripId(null);
+        setInspectedTrip(null);
+        setInspectedPoints([]);
+      }
       toast.success('Trip record deleted.', 'Trip Deleted');
     } catch (err) {
       const msg = getApiErrorMessage(err, 'Failed to delete trip');
@@ -197,7 +269,9 @@ export function TripsPage() {
   const currency = preferences?.currency ?? 'INR';
   const distanceUnit = preferences?.distanceUnit ?? 'km';
   const fuelUnit = preferences?.fuelUnit ?? 'L';
-  const mapPoints = activeRide ? livePoints : inspectedPoints;
+  const activeJourneyRoute = journeyRoutes[selectedRouteIndex] ?? journeyRoutes[0] ?? null;
+  const showingJourney = panelMode === 'journey' && journeyRoutes.length > 0 && !activeRide;
+  const mapPoints = activeRide ? livePoints : showingJourney ? [] : inspectedPoints;
 
   const formatTimer = (secs: number) => {
     const mins = Math.floor(secs / 60);
@@ -278,28 +352,133 @@ export function TripsPage() {
         </Card>
       )}
 
-      {/* Interactive Map + Ride Controller */}
-      <div className="grid gap-6 lg:grid-cols-12">
+      {/* Mode Switcher: Live Ride vs Journey Directions */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-[10px] border border-[#E4E2D9] bg-white p-1 dark:border-[#2B302C] dark:bg-[#171A18]">
+          <button
+            type="button"
+            onClick={() => setPanelMode('ride')}
+            className={`rounded-[8px] px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+              panelMode === 'ride'
+                ? 'bg-[#171A18] text-[#C5F467] dark:bg-[#C5F467] dark:text-[#171A18]'
+                : 'text-[#5C615A] hover:text-[#171A18] dark:text-[#A6AAA3] dark:hover:text-[#F4F3ED]'
+            }`}
+          >
+            Live Ride Tracker
+          </button>
+          <button
+            type="button"
+            onClick={() => setPanelMode('journey')}
+            className={`rounded-[8px] px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+              panelMode === 'journey'
+                ? 'bg-[#171A18] text-[#C5F467] dark:bg-[#C5F467] dark:text-[#171A18]'
+                : 'text-[#5C615A] hover:text-[#171A18] dark:text-[#A6AAA3] dark:hover:text-[#F4F3ED]'
+            }`}
+          >
+            Journey (Directions)
+          </button>
+        </div>
+        {activeJourneyRoute && panelMode === 'ride' && (
+          <button
+            type="button"
+            onClick={() => setPanelMode('journey')}
+            className="text-xs font-semibold text-[#171A18] underline decoration-[#C5F467] decoration-2 underline-offset-4 dark:text-[#F4F3ED]"
+          >
+            Planned Journey: {activeJourneyRoute.distanceKm} {distanceUnit} ·{' '}
+            {activeJourneyRoute.durationMin} min
+          </button>
+        )}
+      </div>
+
+      {/* Interactive Map + Ride / Journey Controller */}
+      <div ref={mapSectionRef} className="grid gap-6 lg:grid-cols-12">
         <div className="lg:col-span-8">
           <TripMap
             points={mapPoints}
             routePoints={activeRide ? routePoints : undefined}
+            plannedRoutes={journeyRoutes}
+            selectedRouteIndex={selectedRouteIndex}
+            onSelectRoute={setSelectedRouteIndex}
+            onPickMapPlace={(role, place) => {
+              setPanelMode('journey');
+              setMapPickedPlace({ ...place, role, nonce: Date.now() });
+              toast.success(
+                `${role === 'source' ? 'Source (A)' : 'Destination (B)'} set to ${place.label}`,
+                'Map Pin Selected',
+              );
+            }}
+            currentPosition={
+              activeRide
+                ? livePoints.length > 0
+                  ? {
+                      latitude: livePoints[livePoints.length - 1].latitude,
+                      longitude: livePoints[livePoints.length - 1].longitude,
+                      accuracy: liveAccuracy ?? livePoints[livePoints.length - 1].accuracy,
+                    }
+                  : null
+                : selectedTripId && inspectedPoints.length > 0 && journeyRoutes.length === 0
+                  ? null
+                  : standbyPosition
+                    ? {
+                        latitude: standbyPosition.latitude,
+                        longitude: standbyPosition.longitude,
+                        accuracy: standbyPosition.accuracy,
+                        heading: standbyPosition.heading,
+                      }
+                    : null
+            }
             isLive={Boolean(activeRide)}
             liveDistanceKm={liveDistanceKm}
-            accuracyMeters={liveAccuracy}
+            accuracyMeters={activeRide ? liveAccuracy : standbyPosition ? Math.round(standbyPosition.accuracy) : null}
             distanceUnit={distanceUnit}
-            className="h-80 w-full sm:h-96"
+            className="h-80 w-full sm:h-[440px]"
           />
         </div>
 
-        <Card variant="dark" className="flex flex-col justify-between p-6 lg:col-span-4">
+        <div className="lg:col-span-4">
+          {panelMode === 'journey' ? (
+            <JourneyPlannerPanel
+              vehicles={vehicles}
+              standbyPosition={standbyPosition}
+              journeyRoutes={journeyRoutes}
+              selectedRouteIndex={selectedRouteIndex}
+              mapPickedPlace={mapPickedPlace}
+              onRoutesChange={(routes, idx = 0) => {
+                setJourneyRoutes(routes);
+                setSelectedRouteIndex(idx);
+              }}
+              onSelectRoute={setSelectedRouteIndex}
+              onJourneyStarted={() => {
+                setPanelMode('ride');
+                void loadData();
+              }}
+            />
+          ) : (
+            <Card variant="dark" className="flex h-full flex-col justify-between p-6">
           <div>
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold uppercase tracking-[0.09em] text-[#C5F467]">
-                Ride Telemetry
+                {activeRide
+                  ? 'Ride Telemetry'
+                  : inspectedTrip
+                    ? 'Selected Ride Details'
+                    : 'Ride Telemetry'}
               </span>
               {activeRide ? (
                 <StatusIndicator tone="active" label="RIDING LIVE" />
+              ) : inspectedTrip ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedTripId(null);
+                    setInspectedTrip(null);
+                    setInspectedPoints([]);
+                  }}
+                  title="Close selected ride"
+                  className="inline-flex items-center gap-1 rounded-[6px] bg-[#232724] px-2 py-0.5 text-[11px] font-semibold text-[#A6AAA3] hover:text-white"
+                >
+                  <X className="h-3 w-3" /> Close
+                </button>
               ) : (
                 <Navigation className="h-4 w-4 text-[#A6AAA3]" />
               )}
@@ -351,6 +530,111 @@ export function TripsPage() {
                   {pendingSyncCount > 0 ? ` · ${pendingSyncCount} points queued for sync` : ''}
                 </p>
               </div>
+            ) : inspectedTrip ? (
+              <div className="mt-4 space-y-3.5">
+                {loadingInspect ? (
+                  <div className="flex items-center gap-2 py-6 text-xs text-[#A6AAA3]">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#C5F467]" /> Loading stored route &amp; details...
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={inspectedTrip.trackingType === 'gps' ? 'lime' : 'sage'}>
+                          {inspectedTrip.trackingType.toUpperCase()}
+                        </Badge>
+                        {inspectedTrip.purpose && (
+                          <span className="rounded-[6px] bg-[#232724] px-2 py-0.5 text-[10.5px] font-semibold text-[#D2D6CE]">
+                            {inspectedTrip.purpose}
+                          </span>
+                        )}
+                        <span className="text-[11px] text-[#A6AAA3]">
+                          {(inspectedTrip.vehicleId as VehicleRef)?.vehicleName ?? 'Bike'}
+                          {(inspectedTrip.vehicleId as VehicleRef)?.registrationNumber
+                            ? ` · ${(inspectedTrip.vehicleId as VehicleRef).registrationNumber}`
+                            : ''}
+                        </span>
+                      </div>
+                      <p className="mt-2 text-sm font-bold leading-snug text-white">
+                        {inspectedTrip.startLocation || 'Origin'} →{' '}
+                        {inspectedTrip.endLocation || 'Destination'}
+                      </p>
+                      <p className="mt-1 text-[11px] text-[#A6AAA3]">
+                        {formatDate(inspectedTrip.startTime)}
+                        {inspectedTrip.endTime ? ` → ${formatDate(inspectedTrip.endTime)}` : ''}
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 rounded-[10px] bg-[#1E221F] p-2.5 text-center">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-[#A6AAA3]">Distance</p>
+                        <p className="mt-0.5 text-sm font-extrabold tabular-nums text-[#C5F467]">
+                          {formatNumber(inspectedTrip.distance, 2)} {distanceUnit}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-[#A6AAA3]">Duration</p>
+                        <p className="mt-0.5 inline-flex items-center justify-center gap-1 text-sm font-extrabold tabular-nums text-white">
+                          <Clock className="h-3 w-3 text-[#A6AAA3]" />
+                          {inspectedTrip.duration}m
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-[#A6AAA3]">Avg Speed</p>
+                        <p className="mt-0.5 inline-flex items-center justify-center gap-1 text-sm font-extrabold tabular-nums text-white">
+                          <Gauge className="h-3 w-3 text-[#C5F467]" />
+                          {inspectedTrip.duration > 0
+                            ? formatNumber((inspectedTrip.distance / inspectedTrip.duration) * 60, 1)
+                            : '0'}{' '}
+                          <span className="text-[10px] font-semibold text-[#A6AAA3]">km/h</span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 border-t border-[#2B302C] pt-3 text-xs">
+                      {inspectedTrip.startOdometer !== undefined &&
+                        inspectedTrip.endOdometer !== undefined && (
+                          <div className="flex items-center justify-between text-[#D2D6CE]">
+                            <span className="text-[#A6AAA3]">Odometer</span>
+                            <span className="font-semibold tabular-nums text-white">
+                              {formatNumber(inspectedTrip.startOdometer, 0)} →{' '}
+                              {formatNumber(inspectedTrip.endOdometer, 0)} {distanceUnit}
+                            </span>
+                          </div>
+                        )}
+                      {inspectedTrip.rideSummary?.mileageKmPerUnit ? (
+                        <div className="flex items-center justify-between text-[#D2D6CE]">
+                          <span className="inline-flex items-center gap-1 text-[#A6AAA3]">
+                            <Fuel className="h-3 w-3 text-[#C5F467]" /> Est. Fuel &amp; Mileage
+                          </span>
+                          <span className="font-semibold tabular-nums text-white">
+                            {inspectedTrip.rideSummary.estimatedFuelCost > 0
+                              ? `${formatCurrency(inspectedTrip.rideSummary.estimatedFuelCost, currency)} · `
+                              : ''}
+                            {inspectedTrip.rideSummary.mileageKmPerUnit} {distanceUnit}/{fuelUnit}
+                          </span>
+                        </div>
+                      ) : null}
+                      <div className="flex items-center justify-between text-[#D2D6CE]">
+                        <span className="text-[#A6AAA3]">Stored GPS Path</span>
+                        <span className="font-semibold tabular-nums text-[#C5F467]">
+                          {inspectedTrip.trackingType === 'gps'
+                            ? inspectedPoints.length > 0
+                              ? `${inspectedPoints.length} GPS pts plotted`
+                              : 'No GPS points recorded'
+                            : 'Manual odometer entry'}
+                        </span>
+                      </div>
+                      {inspectedTrip.notes && (
+                        <div className="rounded-[8px] bg-[#1E221F] px-2.5 py-2 text-[11px] text-[#D2D6CE]">
+                          <span className="font-semibold text-[#A6AAA3]">Notes: </span>
+                          {inspectedTrip.notes}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
             ) : (
               <div className="mt-5 space-y-4">
                 <p className="text-sm font-semibold text-white">Ready for your next ride</p>
@@ -381,6 +665,8 @@ export function TripsPage() {
             )}
           </div>
         </Card>
+          )}
+        </div>
       </div>
 
       {/* Filters */}

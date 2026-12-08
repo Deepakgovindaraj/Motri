@@ -115,5 +115,34 @@ describe('Notifications & Documents API', () => {
       .get('/api/v1/notifications')
       .set('Authorization', `Bearer ${token}`);
     expect(afterReadRes.body.meta.unreadCount).toBe(0);
+
+    // Starting and completing a GPS ride creates in-app ride_started and ride_completed notifications
+    const startRideRes = await request(app)
+      .post('/api/v1/trips')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        vehicleId,
+        trackingType: 'gps',
+        startLocation: 'Saravanampatti',
+      });
+    expect(startRideRes.status).toBe(201);
+
+    const endRideRes = await request(app)
+      .post(`/api/v1/trips/${startRideRes.body.data._id}/complete`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        endLocation: 'Neelikonampalayam',
+        distanceKm: 13.2,
+      });
+    expect(endRideRes.status).toBe(200);
+
+    const rideNotifRes = await request(app)
+      .get('/api/v1/notifications')
+      .set('Authorization', `Bearer ${token}`);
+    expect(rideNotifRes.status).toBe(200);
+    expect(rideNotifRes.body.meta.unreadCount).toBe(2);
+    const notifTypes = (rideNotifRes.body.data as Array<{ type: string }>).map((n) => n.type);
+    expect(notifTypes).toContain('ride_started');
+    expect(notifTypes).toContain('ride_completed');
   });
 });

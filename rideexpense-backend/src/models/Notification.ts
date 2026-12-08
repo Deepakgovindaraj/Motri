@@ -3,7 +3,15 @@ import mongoose, { Document, Schema } from 'mongoose';
 export interface INotification extends Document {
   _id: mongoose.Types.ObjectId;
   userId: mongoose.Types.ObjectId;
-  type: 'budget_alert' | 'maintenance_reminder' | 'insurance_renewal' | 'service_reminder' | 'expense' | 'system';
+  type:
+    | 'budget_alert'
+    | 'maintenance_reminder'
+    | 'insurance_renewal'
+    | 'service_reminder'
+    | 'expense'
+    | 'ride_started'
+    | 'ride_completed'
+    | 'system';
   title: string;
   body: string;
   isRead: boolean;
@@ -22,7 +30,16 @@ const notificationSchema = new Schema<INotification>(
     },
     type: {
       type: String,
-      enum: ['budget_alert', 'maintenance_reminder', 'insurance_renewal', 'service_reminder', 'expense', 'system'],
+      enum: [
+        'budget_alert',
+        'maintenance_reminder',
+        'insurance_renewal',
+        'service_reminder',
+        'expense',
+        'ride_started',
+        'ride_completed',
+        'system',
+      ],
       required: true,
     },
     title: {

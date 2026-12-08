@@ -3,12 +3,18 @@ import { LocateFixed, MapPin, Navigation, RefreshCw, Square } from 'lucide-react
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
 import { Modal } from './ui/Modal';
+import { TripMap } from './TripMap';
 import { useAuth } from '../context/AuthContext';
 import { useRide } from '../context/RideContext';
 import { useToast } from '../context/ToastContext';
 import { TripLocationPoint } from '../types';
 import { formatNumber, getApiErrorMessage } from '../utils/formatters';
-import { DetectedCoordinate, detectCurrentPosition } from '../utils/location';
+import {
+  DetectedCoordinate,
+  haversineDistanceKm,
+  reverseGeocodeLabel,
+  watchLiveLocation,
+} from '../utils/location';
 
 export function StopRideModal({
   open,
@@ -22,6 +28,7 @@ export function StopRideModal({
   const { preferences } = useAuth();
   const { activeRide, liveDistanceKm, stopRide, isBusy } = useRide();
   const toast = useToast();
+
   const [endLocation, setEndLocation] = useState('');
   const [detectedCoord, setDetectedCoord] = useState<DetectedCoordinate | null>(null);
   const [endOdometer, setEndOdometer] = useState('');
@@ -30,44 +37,145 @@ export function StopRideModal({
   const [locHint, setLocHint] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const detectEpochRef = useRef(0);
+  const watchCleanupRef = useRef<(() => void) | null>(null);
+  const bestAccRef = useRef<number>(Infinity);
+  const lastGeocodedRef = useRef<{ lat: number; lon: number } | null>(null);
+  const manualOverrideRef = useRef<boolean>(false);
+  const geocodeEpochRef = useRef<number>(0);
+  const locationNotifiedRef = useRef<boolean>(false);
 
-  const runExactDetection = useCallback(async () => {
-    const epoch = ++detectEpochRef.current;
-    setDetecting(true);
-    setLocHint(null);
-    try {
-      const pos = await detectCurrentPosition({ desiredAccuracyMeters: 25, maxWaitMs: 4500 });
-      if (detectEpochRef.current !== epoch) return;
-      setDetectedCoord(pos);
-      setEndLocation(pos.label);
-    } catch (err) {
-      if (detectEpochRef.current !== epoch) return;
-      setLocHint(err instanceof Error ? err.message : 'Unable to lock destination GPS');
-    } finally {
-      if (detectEpochRef.current === epoch) {
-        setDetecting(false);
-      }
+  const stopWatching = useCallback(() => {
+    if (watchCleanupRef.current) {
+      watchCleanupRef.current();
+      watchCleanupRef.current = null;
     }
   }, []);
 
+  const updatePinAndGeocode = useCallback(
+    async (lat: number, lon: number, accuracy?: number, speed?: number | null, timestamp?: number) => {
+      const epoch = ++geocodeEpochRef.current;
+      const label = await reverseGeocodeLabel(lat, lon);
+      if (geocodeEpochRef.current !== epoch) return;
+
+      setDetectedCoord({
+        latitude: lat,
+        longitude: lon,
+        accuracy,
+        speed: speed ?? null,
+        timestamp: timestamp ?? Date.now(),
+        label,
+      });
+      if (!manualOverrideRef.current) {
+        setEndLocation(label);
+      }
+      if (!locationNotifiedRef.current) {
+        locationNotifiedRef.current = true;
+        toast.success(
+          accuracy ? `${label} (±${Math.round(accuracy)}m)` : label,
+          'Location Detected',
+        );
+      }
+    },
+    [toast],
+  );
+
+  const startLiveLock = useCallback(() => {
+    stopWatching();
+    bestAccRef.current = Infinity;
+    lastGeocodedRef.current = null;
+    manualOverrideRef.current = false;
+    locationNotifiedRef.current = false;
+    setDetecting(true);
+    setLocHint(null);
+
+    watchCleanupRef.current = watchLiveLocation(
+      (fix) => {
+        const movedKm = lastGeocodedRef.current
+          ? haversineDistanceKm(
+              lastGeocodedRef.current.lat,
+              lastGeocodedRef.current.lon,
+              fix.latitude,
+              fix.longitude,
+            )
+          : Infinity;
+
+        const isSharper = fix.accuracy <= bestAccRef.current;
+        const isGoodMovement = fix.accuracy <= 60 && movedKm >= 0.02;
+
+        if (!isSharper && !isGoodMovement) return;
+
+        bestAccRef.current = Math.min(bestAccRef.current, fix.accuracy);
+        lastGeocodedRef.current = { lat: fix.latitude, lon: fix.longitude };
+
+        setDetectedCoord((prev) => ({
+          latitude: fix.latitude,
+          longitude: fix.longitude,
+          accuracy: fix.accuracy,
+          speed: fix.speed,
+          heading: fix.heading,
+          timestamp: fix.timestamp,
+          label: prev?.label || `${fix.latitude.toFixed(5)}, ${fix.longitude.toFixed(5)}`,
+        }));
+
+        // Stop button spinner as soon as any valid location fix is received
+        setDetecting(false);
+        if (fix.accuracy <= 35) {
+          setLocHint(null);
+        } else if (fix.accuracy > 100) {
+          setLocHint(
+            `Detected via Wi-Fi/cell (±${Math.round(fix.accuracy)}m). Tap the map to fine-tune pin if indoors.`,
+          );
+        } else {
+          setLocHint(null);
+        }
+
+        void updatePinAndGeocode(
+          fix.latitude,
+          fix.longitude,
+          fix.accuracy,
+          fix.speed,
+          fix.timestamp,
+        );
+      },
+      (msg) => {
+        setDetecting(false);
+        setLocHint(msg);
+      },
+    );
+  }, [stopWatching, updatePinAndGeocode]);
+
   useEffect(() => {
     if (!open || !activeRide) {
-      detectEpochRef.current += 1;
+      stopWatching();
+      geocodeEpochRef.current += 1;
       return;
     }
     setError(null);
     setEndOdometer('');
     setNotes('');
     setDetectedCoord(null);
-    void runExactDetection();
-  }, [open, activeRide, runExactDetection]);
+    setEndLocation('');
+    startLiveLock();
+
+    return () => {
+      stopWatching();
+    };
+  }, [open, activeRide, startLiveLock, stopWatching]);
+
+  const handleManualPinMove = (lat: number, lon: number) => {
+    stopWatching();
+    manualOverrideRef.current = false;
+    setDetecting(false);
+    setLocHint(null);
+    void updatePinAndGeocode(lat, lon, 5, 0, Date.now());
+  };
 
   const distanceUnit = preferences?.distanceUnit ?? 'km';
 
   const handleStop = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    stopWatching();
 
     const finalPoint: TripLocationPoint | null = detectedCoord
       ? {
@@ -88,9 +196,9 @@ export function StopRideModal({
       });
       toast.success(
         completed
-          ? `${formatNumber(completed.distance, 2)} ${distanceUnit} recorded in ${completed.duration} min.`
+          ? `${completed.startLocation || 'Origin'} → ${completed.endLocation || 'Destination'}: ${formatNumber(completed.distance, 2)} ${distanceUnit} in ${completed.duration} min.`
           : 'Ride completed and saved.',
-        'Ride Completed',
+        'Ride Ended',
       );
       onClose();
       onCompleted?.();
@@ -106,7 +214,7 @@ export function StopRideModal({
       open={open}
       onClose={onClose}
       title="Stop Ride & Calculate Summary"
-      subtitle="Confirm your destination to calculate exact road KMs, bike mileage, and fuel cost."
+      subtitle="Confirm your exact destination pin to calculate road KMs, bike mileage, and fuel cost."
     >
       <form onSubmit={handleStop} className="space-y-4">
         {error && (
@@ -122,8 +230,8 @@ export function StopRideModal({
           </p>
         </div>
 
-        <div className="rounded-[10px] border border-[#E4E2D9] bg-[#FAF9F5] p-3.5 dark:border-[#2B302C] dark:bg-[#1E221F]">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#5C615A] dark:text-[#B0B4AD]">
+        <div className="space-y-2.5 rounded-[10px] border border-[#E4E2D9] bg-[#FAF9F5] p-3.5 dark:border-[#2B302C] dark:bg-[#1E221F]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#5C615A] dark:text-[#B0B4AD]">
             <span className="inline-flex items-center gap-1.5">
               <MapPin className="h-3.5 w-3.5 text-[#171A18] dark:text-[#C5F467]" />
               Exact Destination Location
@@ -131,19 +239,21 @@ export function StopRideModal({
             <div className="flex items-center gap-2">
               {detecting ? (
                 <span className="inline-flex items-center gap-1 rounded-[6px] bg-[#DCE8D0] px-2 py-0.5 text-[11px] font-semibold text-[#23331A] dark:bg-[#1E2E18] dark:text-[#C5F467]">
-                  <Navigation className="h-3 w-3 animate-pulse" /> Locking...
+                  <Navigation className="h-3 w-3 animate-pulse" />
+                  {detectedCoord?.accuracy
+                    ? `Refining ±${Math.round(detectedCoord.accuracy)}m`
+                    : 'Locking...'}
                 </span>
               ) : detectedCoord ? (
                 <span className="inline-flex items-center gap-1 rounded-[6px] bg-[#C5F467] px-2 py-0.5 text-[11px] font-bold text-[#171A18]">
                   <LocateFixed className="h-3 w-3" />
-                  {detectedCoord.accuracy ? `±${Math.round(detectedCoord.accuracy)}m` : 'Locked'}
+                  {detectedCoord.accuracy ? `Exact ±${Math.round(detectedCoord.accuracy)}m` : 'Locked'}
                 </span>
               ) : null}
               <button
                 type="button"
-                onClick={() => void runExactDetection()}
-                disabled={detecting}
-                className="inline-flex items-center gap-1 rounded-[6px] border border-[#DCDAD0] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#171A18] hover:bg-[#F4F3ED] disabled:opacity-60 dark:border-[#343A35] dark:bg-[#171A18] dark:text-[#F4F3ED] dark:hover:bg-[#232724]"
+                onClick={startLiveLock}
+                className="inline-flex items-center gap-1 rounded-[6px] border border-[#DCDAD0] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#171A18] hover:bg-[#F4F3ED] dark:border-[#343A35] dark:bg-[#171A18] dark:text-[#F4F3ED] dark:hover:bg-[#232724]"
               >
                 <RefreshCw className={`h-3 w-3 ${detecting ? 'animate-spin' : ''}`} />
                 Re-detect
@@ -154,18 +264,37 @@ export function StopRideModal({
           <input
             type="text"
             value={endLocation}
-            onChange={(e) => setEndLocation(e.target.value)}
+            onChange={(e) => {
+              manualOverrideRef.current = true;
+              setEndLocation(e.target.value);
+            }}
             placeholder="Detected destination or enter place name"
             className="w-full rounded-[8px] border border-[#DCDAD0] bg-white px-3 py-2 text-sm text-[#171A18] placeholder-[#A6AAA3] focus:border-[#171A18] focus:outline-none dark:border-[#343A35] dark:bg-[#171A18] dark:text-[#F4F3ED] dark:placeholder-[#7D827A] dark:focus:border-[#C5F467]"
           />
 
+          <TripMap
+            points={[]}
+            currentPosition={
+              detectedCoord
+                ? {
+                    latitude: detectedCoord.latitude,
+                    longitude: detectedCoord.longitude,
+                    accuracy: detectedCoord.accuracy,
+                  }
+                : null
+            }
+            interactivePin
+            onPinMove={handleManualPinMove}
+            className="h-40 w-full"
+          />
+
           {detectedCoord && (
-            <p className="mt-1.5 text-[11px] tabular-nums text-[#7D827A] dark:text-[#8E938B]">
+            <p className="text-[11px] tabular-nums text-[#7D827A] dark:text-[#8E938B]">
               GPS: {detectedCoord.latitude.toFixed(5)}, {detectedCoord.longitude.toFixed(5)}
             </p>
           )}
           {locHint && (
-            <p className="mt-1 text-[11px] font-medium text-[#B42318] dark:text-[#FCA5A5]">
+            <p className="text-[11px] font-medium text-[#B42318] dark:text-[#FCA5A5]">
               {locHint}
             </p>
           )}

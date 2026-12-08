@@ -30,6 +30,7 @@ import { useToast } from '../context/ToastContext';
 import { notificationService } from '../services/notificationService';
 import { AppNotification } from '../types';
 import { formatDate } from '../utils/formatters';
+import { NOTIFICATIONS_UPDATED_EVENT } from '../utils/rideNotifications';
 
 const primaryNav = [
   { to: '/dashboard', label: 'Overview', icon: LayoutGrid },
@@ -84,6 +85,16 @@ export function AppLayout() {
   useEffect(() => {
     void loadNotifications();
   }, [location.pathname]);
+
+  useEffect(() => {
+    const refreshHandler = () => void loadNotifications();
+    window.addEventListener(NOTIFICATIONS_UPDATED_EVENT, refreshHandler);
+    window.addEventListener('focus', refreshHandler);
+    return () => {
+      window.removeEventListener(NOTIFICATIONS_UPDATED_EVENT, refreshHandler);
+      window.removeEventListener('focus', refreshHandler);
+    };
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -224,7 +235,13 @@ export function AppLayout() {
                       notifications.map((n) => (
                         <div
                           key={n._id}
-                          onClick={() => !n.isRead && void handleMarkRead(n._id)}
+                          onClick={() => {
+                            if (!n.isRead) void handleMarkRead(n._id);
+                            if (n.type === 'ride_started' || n.type === 'ride_completed') {
+                              setNotifOpen(false);
+                              navigate('/trips');
+                            }
+                          }}
                           className={`cursor-pointer px-4 py-3 transition-colors hover:bg-[#FAF9F5] dark:hover:bg-[#1E221F] ${
                             n.isRead ? 'opacity-65' : 'bg-[#FAF9F5] dark:bg-[#1E221F]'
                           }`}
